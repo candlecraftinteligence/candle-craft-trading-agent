@@ -429,6 +429,7 @@ def evaluate_lifecycle_transition(
     setup_tolerance_pct: Decimal = DEFAULT_SETUP_MERGE_TOLERANCE_PCT,
     symbol_health_score: Any = NA,
     symbol_health_penalty_cycles: int = 0,
+    repeated_pending_bar: bool = False,
 ) -> SetupTransitionResult:
     timestamp = now or now_utc_iso()
     required_cycles = _required_confirmation_cycles(required_confirmation_cycles, symbol_health_penalty_cycles)
@@ -636,6 +637,7 @@ def evaluate_lifecycle_transition(
         updated_record,
         observation,
         next_state,
+        repeated_pending_bar=repeated_pending_bar,
     )
     reason = _reason_for_state(next_state, observation)
     if geometry_diagnostic != NA and next_state == updated_record.current_state:
@@ -850,7 +852,13 @@ def next_state_for_observation(
             return SetupLifecycleState.ACTIONABLE_A_GRADE
         if target == SetupLifecycleState.A_GRADE_WATCH:
             return SetupLifecycleState.A_GRADE_WATCH
-        if observation.sweep_detected and observation.structure_shift_detected:
+        # Repeated closed bars can retain a sweep and BOS while the planned
+        # limit is still untouched. A separately witnessed touch is handled above.
+        if (
+            observation.sweep_detected
+            and observation.structure_shift_detected
+            and _status_key(observation.failed_gate) not in {"entry_zone_not_touched", "limit_zone_not_touched"}
+        ):
             return SetupLifecycleState.TRIGGERED
         if not observation.sweep_detected and target == SetupLifecycleState.WATCHLISTED:
             return SetupLifecycleState.WATCHLISTED
@@ -1457,6 +1465,8 @@ def _apply_decay_if_needed(
     updated: SetupLifecycleRecord,
     observation: LifecycleObservation,
     next_state: SetupLifecycleState,
+    *,
+    repeated_pending_bar: bool,
 ) -> tuple[SetupLifecycleState, SetupLifecycleRecord, str]:
     if next_state != previous.current_state or next_state not in DECAYABLE_STATES:
         return next_state, updated, NA
@@ -1465,6 +1475,8 @@ def _apply_decay_if_needed(
     if updated.setup_identity != previous.setup_identity:
         return next_state, updated, NA
     if observation.entry_filled or _terminal_observation(observation):
+        return next_state, updated, NA
+    if repeated_pending_bar and next_state == SetupLifecycleState.STALKING:
         return next_state, updated, NA
 
     next_grade = _decayed_grade(updated.quality_grade_current)

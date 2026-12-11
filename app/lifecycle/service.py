@@ -18,7 +18,7 @@ from app.data.candle_batch_evidence import (
     HANDOFF_UNAVAILABLE,
     associate_execution_handoff,
 )
-from app.data.candle_freshness import observation_has_essential_freshness_failure
+from app.data.candle_freshness import observation_has_essential_freshness_failure, required_scheduled_close_ms
 from app.data.dtos import NA
 from app.formatters.scanner_display import build_symbol_display, representative_strategy_diagnostics
 from app.lifecycle.identity import generation_rotation_reason, new_setup_generation_id
@@ -77,6 +77,7 @@ from app.runtime_epoch.origin import (
     decision_cutoff_from_symbol_result,
     evaluate_symbol_origin,
     evaluation_completed_at_from_symbol_result,
+    load_granted_origin,
     origin_kind_from_symbol_result,
     persist_blocked_symbol_origin,
     producer_acquisition_from_symbol_result,
@@ -597,6 +598,9 @@ class SetupLifecycleService:
                 setup_tolerance_pct=self.setup_tolerance_pct,
                 symbol_health_score=health_score,
                 symbol_health_penalty_cycles=health_penalty_cycles,
+                repeated_pending_bar=_repeated_pending_bar(
+                    connection, existing, observation, symbol_result, origin.decision_cutoff_at,
+                ),
             )
         final_record = transition.record
         outcome_progress: SetupLifecycleOutcomeProgress | None = None
@@ -1132,6 +1136,44 @@ def _generation_terminal_observation(observation: LifecycleObservation) -> bool:
         or observation.invalidated
         or observation.expired
     )
+
+
+def _repeated_pending_bar(
+    connection: sqlite3.Connection,
+    existing: SetupLifecycleRecord | None,
+    observation: LifecycleObservation,
+    symbol_result: ScannerSymbolResult,
+    cutoff: str | None,
+) -> bool:
+    """A poll before the first new execution close gives no new chance to react."""
+    candles = symbol_result.lifecycle_execution_candles
+    if (
+        existing is None or existing.current_state != SetupLifecycleState.STALKING
+        or not existing.creation_origin_id or not candles
+        or observation.failed_gate not in {"entry_zone_not_touched", "limit_zone_not_touched"}
+        or existing.failed_gate != observation.failed_gate
+        or observation.structural_anchor == NA or observation.structural_anchor != existing.structural_anchor
+        or observation.data_health_failed or observation.required_data_missing or observation.required_data_unverified
+        or existing.quality_score != observation.quality_score
+        or existing.readiness_score != observation.readiness_score
+        or existing.quality_grade_current != observation.quality_grade
+        or not observation.sweep_detected or not observation.structure_shift_detected
+        or any(
+            getattr(existing, key) == NA or getattr(existing, key) != getattr(observation, key)
+            for key in ("entry_low", "entry_high", "stop_loss", "tp1", "tp2", "tp3", "rr")
+        )
+    ):
+        return False
+    created = load_granted_origin(connection, existing.creation_origin_id)
+    if created is None or created["runtime_epoch_id"] != existing.runtime_epoch_id or created["symbol"] != existing.symbol:
+        return False
+    timeframe = symbol_result.lifecycle_execution_timeframe
+    try:
+        first = required_scheduled_close_ms(timeframe, created["decision_cutoff_at"])
+        current = required_scheduled_close_ms(timeframe, cutoff)
+    except ValueError:
+        return False
+    return first == current and _field_value(candles[-1], "close_timestamp") == current - 1
 
 
 def _structural_anchor_from_symbol_result(

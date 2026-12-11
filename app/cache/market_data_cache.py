@@ -40,6 +40,7 @@ from app.data.candle_batch_evidence import (
     observe_cache_delivery,
     unavailable_delivery,
 )
+from app.data.candle_request_timing import mark_candle_request_phase
 from app.data.exchange_clients import BaseExchangeClient
 
 T = TypeVar("T")
@@ -56,6 +57,12 @@ class LocalCacheFetchResult:
     expires_at: float | None
     retained_upstream: Any | None
     file_loaded_entry: bool
+
+
+@dataclass
+class _PendingFetch:
+    task: asyncio.Task[LocalCacheFetchResult]
+    waiters: int = 0
 
 DEFAULT_TTLS_SECONDS: dict[str, int] = {
     "candles": 60,
@@ -101,7 +108,7 @@ class MarketDataCache:
         if max_entries < 1 or max_file_bytes < 1024:
             raise ValueError("invalid market-cache budget")
         self.max_entries, self.max_file_bytes = max_entries, max_file_bytes
-        self._inflight: dict[str, asyncio.Task] = {}
+        self._inflight: dict[str, _PendingFetch] = {}
         self._entries: dict[str, dict[str, Any]] = {}
         self._capture_by_entry_id: dict[int, Any] = {}
         self._file_loaded_entry_ids: set[int] = set()
@@ -164,26 +171,47 @@ class MarketDataCache:
         if existing is not None and float(existing.get("expires_at", 0)) > self._now():
             return await self._fetch_with_local_delivery(**kwargs)
         pending = self._inflight.get(key)
-        if pending is not None:
-            result = await asyncio.shield(pending)
+        # A retry may arrive while the abandoned transport releases its slot.
+        # Keep it within the inflight budget until cleanup finishes.
+        while pending is not None and pending.waiters == 0 and pending.task.cancelling():
+            mark_candle_request_phase("shared_cache_wait")
+            await asyncio.shield(asyncio.gather(pending.task, return_exceptions=True))
+            pending = self._inflight.get(key)
+
+        joined = pending is not None
+        if pending is None:
+            if len(self._inflight) >= 128:
+                raise RuntimeError("market-data inflight budget exhausted")
+            task = asyncio.create_task(self._fetch_with_local_delivery(**kwargs))
+            self._inflight[key] = pending = _PendingFetch(task)
+
+            def done(completed):
+                if self._inflight.get(key) is pending:
+                    self._inflight.pop(key)
+                if not completed.cancelled():
+                    completed.exception()
+
+            task.add_done_callback(done)
+        else:
+            mark_candle_request_phase("shared_cache_wait")
+
+        pending.waiters += 1
+        try:
+            result = await asyncio.shield(pending.task)
+        finally:
+            pending.waiters -= 1
+            if pending.waiters == 0 and not pending.task.done() and not pending.task.cancelling():
+                pending.task.cancel()
+        if joined:
             self.hits += 1
             return replace(result, value=copy.deepcopy(result.value), delivery_kind=CACHE_KIND_HIT)
-        if len(self._inflight) >= 128:
-            raise RuntimeError("market-data inflight budget exhausted")
-        task = asyncio.create_task(self._fetch_with_local_delivery(**kwargs))
-        self._inflight[key] = task
-        def done(completed):
-            if self._inflight.get(key) is completed:
-                self._inflight.pop(key, None)
-            if not completed.cancelled():
-                completed.exception()  # drain failures after a cancelled waiter
-        task.add_done_callback(done)
-        return await asyncio.shield(task)
+        return result
 
     async def aclose(self) -> None:
-        tasks = tuple(self._inflight.values())
+        tasks = tuple(pending.task for pending in self._inflight.values())
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _fetch_with_local_delivery(self, *, data_type, key_parts, fetch,

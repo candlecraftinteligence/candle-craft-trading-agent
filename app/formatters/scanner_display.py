@@ -252,6 +252,7 @@ def display_fields(symbol_result: ScannerSymbolResult, *, display_rank: int | No
         "display_reason": display.display_reason,
         "hidden_by_default": display.hidden_by_default,
         "failed_stage": display.failed_stage,
+        "failed_gate": _diagnostics_failed_gate(diagnostics),
         "display_status": display.display_status,
         "display_status_label": display.display_status_label,
         "setup_progress_total": display.setup_progress_total,
@@ -1826,6 +1827,10 @@ def _failed_stage(
 ) -> str:
     if display_status == "valid_setup":
         return NA
+    if display_status == "scan_error":
+        if symbol_result.timeout_status == "request_timeout" or symbol_result.rejection_category == "PROVIDER_FAILURE":
+            return "data"
+        return _display(symbol_result.rejection_stage)
     if failed_gate != NA:
         return _stage_name(failed_gate, display_status)
     if symbol_result.rejection_stage != NA:

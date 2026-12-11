@@ -672,6 +672,32 @@ def test_scan_run_manifest_appends_one_compact_row_per_scan_loop(tmp_path, monke
     assert history["runs"] == [row]
 
 
+@pytest.mark.parametrize(("timeout", "stage", "gate"), [
+    (True, "data", NA),
+    (False, "structure", "missing_confirmation_structure_shift"),
+])
+def test_manifest_and_stored_gate_distinguish_timeout_from_strategy(tmp_path, timeout, stage, gate):
+    from app.pipeline.scanner_runner import _scan_error_result
+
+    symbols = ("BTCUSDT",)
+    config = ScannerRunConfig(symbols=symbols, exchange="binance", account_equity=10000, risk_per_trade_pct=1)
+    result = asyncio.run(FakeScannerRunner().run(config))
+    if timeout:
+        failure = _scan_error_result("BTCUSDT", "BTCUSDT 15m candles request timed out after 12 seconds",
+                                     timeout_status="request_timeout", category="PROVIDER_FAILURE")
+        result = _run_result_for((failure,))
+    ranked = rank_scan_results(result.results)
+    watchlist = run_scan.WatchlistResolution(symbols=symbols, source_label="manual",
+        universe=run_scan.manual_symbol_universe(symbols, requested_size=1))
+    manifest = run_scan._scan_run_manifest_row(result, watchlist=watchlist, ranked_results=ranked)
+    assert result.results[0].iteration_outcome == ("timed_out" if timeout else "rejected")
+    assert manifest["failed_stage_counts"] == {stage: 1}
+    db = tmp_path / "reporting.db"
+    run_scan.store_scan_result(db, result, ranked_results=ranked, run_id="reporting")
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT failed_gate FROM symbol_results").fetchall() == [(gate,)]
+
+
 def test_scan_run_manifest_counts_actionable_a_grade_separately_from_confirmed() -> None:
     actionable_lifecycle = _lifecycle_record("ACTIONUSDT", SetupLifecycleState.ACTIONABLE_A_GRADE).model_copy(
         update={
