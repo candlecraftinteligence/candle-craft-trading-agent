@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from app.data.candle_request_timing import mark_candle_request_phase
 from app.data.dtos import CandleDTO, FundingDTO, OpenInterestDTO, TickerDTO
 from app.data.exceptions import (
     ExchangeMalformedJSONError,
@@ -118,13 +119,19 @@ class PublicHTTPExchangeClient(BaseExchangeClient):
         # Histories/ratios and bulk metadata have smaller concurrency budgets.
         limit = 1 if "exchangeInfo" in path else 2 if any(term in path for term in ("Hist", "Ratio", "funding")) else 4
         endpoint_slot = self._endpoint_slots.setdefault(path, asyncio.Semaphore(limit))
-        async with self._request_slots, endpoint_slot:
-            return await self._send_bounded(path, params=params)
+        # A queued history request must not reserve capacity needed by candles.
+        mark_candle_request_phase("endpoint_slot")
+        async with endpoint_slot:
+            mark_candle_request_phase("client_slot")
+            async with self._request_slots:
+                return await self._send_bounded(path, params=params)
 
     async def _send_bounded(self, path, *, params):
         remaining = self._rate_limit_until-time.monotonic()
         if remaining > 0:
+            mark_candle_request_phase("provider_cooldown")
             raise ExchangeRateLimitError(f"{self.exchange_name} provider cooldown", status_code=429, retry_after=remaining)
+        mark_candle_request_phase("http_transport")
         try:
             async with self._http_client.stream("GET", path, params=params) as upstream:
                 body = bytearray()
@@ -140,12 +147,13 @@ class PublicHTTPExchangeClient(BaseExchangeClient):
                 response = httpx.Response(upstream.status_code, headers=headers,
                                           content=bytes(body), request=upstream.request)
         except httpx.TimeoutException as exc:
-            raise ExchangeTimeoutError(f"{self.exchange_name} request timed out: {path}") from exc
+            raise ExchangeTimeoutError(f"{self.exchange_name} request timed out: {path} ({type(exc).__name__})") from exc
         except httpx.DecodingError as exc:
             raise ExchangeResponseError(f"{self.exchange_name} invalid content encoding: {path}") from exc
         except httpx.TransportError as exc:
             raise ExchangeNetworkError(f"{self.exchange_name} request failed: {path}") from exc
 
+        mark_candle_request_phase("response_received")
         if response.status_code in {418, 429}:
             retry_after = self._parse_retry_after(response)
             self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + (retry_after or self._retry_base_delay))
@@ -174,6 +182,9 @@ class PublicHTTPExchangeClient(BaseExchangeClient):
 
     def _record_retry_event(self, event: dict[str, Any]) -> None:
         self._retry_events.append(dict(event))
+        if event["will_retry"]:
+            phase = "rate_limit_backoff" if event["error_type"] == "ExchangeRateLimitError" else "retry_backoff"
+            mark_candle_request_phase(phase)
 
     @staticmethod
     def _parse_retry_after(response: httpx.Response) -> float | None:

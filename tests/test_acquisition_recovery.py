@@ -8,7 +8,8 @@ import pytest
 
 from app.cache.market_data_cache import CachedMarketDataClient, MarketDataCache, CANDLE_PERIOD_SECONDS
 from app.data.exchange_clients import BinanceFuturesClient
-from app.data.exceptions import ExchangeRateLimitError, ExchangeResponseError
+from app.data.exceptions import ExchangeRateLimitError, ExchangeResponseError, ExchangeTimeoutError
+from app.pipeline.scanner_runner import ScannerRunConfig, ScannerRunner
 
 pytestmark = pytest.mark.no_auto_epoch
 
@@ -168,4 +169,130 @@ def test_http_concurrency_and_response_memory_are_bounded():
             assert peak[0] <= 2
             client._max_response_bytes = 2
             with pytest.raises(ExchangeResponseError): await client._get_json("/fapi/v1/ticker/price")
+    asyncio.run(scenario())
+
+
+def test_busy_history_endpoint_does_not_consume_free_candle_capacity():
+    async def scenario():
+        history_active = 0
+        saturated, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(request):
+            nonlocal history_active
+            if request.url.path.endswith("Hist"):
+                history_active += 1
+                if history_active == 2:
+                    saturated.set()
+                await release.wait()
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[[0, "10", "11", "9", "10", "2", 899999]])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://exchange.test") as http:
+            client = BinanceFuturesClient(http_client=http)
+            histories = [asyncio.create_task(client._get_json("/futures/data/openInterestHist"))
+                         for _ in range(4)]
+            try:
+                await asyncio.wait_for(saturated.wait(), 2)
+                candles = await asyncio.wait_for(client.get_klines("ETHUSDT", "15m", 1), 0.5)
+                assert candles[0].close == 10
+                assert history_active == 2
+            finally:
+                release.set()
+                await asyncio.gather(*histories)
+                await client.aclose()
+    asyncio.run(scenario())
+
+
+def test_last_cache_waiter_releases_source_and_next_request_can_recover():
+    async def scenario():
+        cache = MarketDataCache()
+        started, cancelling, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def fetch():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelling.set()
+                    await finish.wait()
+            return "fresh"
+
+        async def read():
+            return await cache.get_or_fetch(data_type="candles", key_parts={"symbol": "ETHUSDT"}, fetch=fetch)
+
+        first = asyncio.create_task(read())
+        try:
+            await started.wait()
+            first.cancel()
+            await asyncio.wait_for(cancelling.wait(), 1)
+            retry = asyncio.create_task(read())
+            await asyncio.sleep(0)
+            assert calls == 1
+            finish.set()
+            assert await asyncio.wait_for(retry, 1) == "fresh"
+            assert calls == 2
+        finally:
+            finish.set()
+            await cache.aclose()
+            await asyncio.gather(first, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("blocked_in", ["endpoint_slot", "client_slot", "http_transport", "rate_limit_backoff"])
+def test_candle_timeout_reports_observed_wait_and_recovers_on_same_client(blocked_in):
+    async def scenario():
+        requests = []
+        block_response = True
+        full_pool = asyncio.Event()
+
+        async def handler(request):
+            requests.append((request.url.path, request.url.params.get("symbol")))
+            if len(requests) == 4:
+                full_pool.set()
+            if block_response:
+                if blocked_in == "rate_limit_backoff":
+                    return httpx.Response(429, headers={"Retry-After": "60"})
+                await asyncio.Event().wait()
+            return httpx.Response(200, json=[[0, "10", "11", "9", "10", "2", 899999]])
+
+        config = ScannerRunConfig(symbols=["ETHUSDT"], exchange="binance", account_equity=10000,
+                                  risk_per_trade_pct=1, request_timeout_sec=0.1)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://exchange.test") as http:
+            client = BinanceFuturesClient(http_client=http)
+            cache = MarketDataCache()
+            cached = CachedMarketDataClient(client, cache)
+            runner = ScannerRunner(exchange_client=cached)
+
+            async def candles():
+                return await runner._request_klines_delivery(cached, config, "ETHUSDT", "15m", 1, "ETHUSDT 15m candles")
+
+            holders = []
+            try:
+                if blocked_in in {"client_slot", "endpoint_slot"}:
+                    path = "/fapi/v1/klines" if blocked_in == "endpoint_slot" else "/fapi/v1/ticker/24hr"
+                    holders = [asyncio.create_task(client._get_json(path)) for _ in range(4)]
+                    await asyncio.wait_for(full_pool.wait(), 2)
+                with pytest.raises(ExchangeTimeoutError) as error:
+                    await candles()
+                message = str(error.value)
+                assert f"phase={blocked_in}" in message
+                assert "slot_ms=" in message and "http_ms=" in message
+                expected_attempts = 0 if blocked_in in {"client_slot", "endpoint_slot"} else 1
+                assert requests.count(("/fapi/v1/klines", "ETHUSDT")) == expected_attempts
+            finally:
+                for task in holders:
+                    task.cancel()
+                await asyncio.gather(*holders, return_exceptions=True)
+                block_response = False
+            try:
+                client._rate_limit_until = 0  # Simulate the end of the provider's cooldown.
+                recovered = await candles()
+                assert recovered.returned_sequence[0].close == 10
+            finally:
+                await cache.aclose()
+                await client.aclose()
     asyncio.run(scenario())

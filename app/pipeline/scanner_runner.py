@@ -120,6 +120,7 @@ from app.data.candle_batch_evidence import (
     observe_synthetic_2d_resample,
     unavailable_delivery,
 )
+from app.data.candle_request_timing import observe_candle_request
 from app.data.candle_freshness import (
     POLICY_VERSION,
     CandleFreshnessStatus,
@@ -2960,7 +2961,11 @@ class ScannerRunner:
                 capture_clock=self.capture_clock,
             )
 
-        return await self._request_public_api(config, label, call, timeout_sec=timeout_sec)
+        with observe_candle_request() as timing:
+            try:
+                return await self._request_public_api(config, label, call, timeout_sec=timeout_sec)
+            except ExchangeTimeoutError as exc:
+                raise ExchangeTimeoutError(f"{exc} [{timing.describe()}]") from exc
 
     def _observe_closed_delivery(
         self,

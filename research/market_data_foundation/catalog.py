@@ -36,7 +36,7 @@ INVENTORY: tuple[dict[str, Any], ...] = (
         "code_refs": (
             {"path": "app/data/exchange_clients/binance_futures.py", "line": 115, "contains": '"/fapi/v1/klines"'},
             {"path": "app/data/normalizers/binance.py", "line": 41, "contains": "volume=decimal_from(require_index(raw, 5, row_path)"},
-            {"path": "app/cache/market_data_cache.py", "line": 61, "contains": '"candles": 60'},
+            {"path": "app/cache/market_data_cache.py", "line": 68, "contains": '"candles": 60'},
         ),
     },
     {
@@ -135,7 +135,7 @@ INVENTORY: tuple[dict[str, Any], ...] = (
         "code_refs": (
             {"path": "app/data/exchange_clients/binance_futures.py", "line": 148, "contains": '"/fapi/v1/ticker/24hr"'},
             {"path": "app/data/normalizers/bybit.py", "line": 79, "contains": '"bybit.ticker"'},
-            {"path": "app/cache/market_data_cache.py", "line": 62, "contains": '"ticker": 15'},
+            {"path": "app/cache/market_data_cache.py", "line": 69, "contains": '"ticker": 15'},
         ),
     },
     {
@@ -201,10 +201,10 @@ INVENTORY: tuple[dict[str, Any], ...] = (
         "code_refs": (
             {"path": "app/data/derivatives_source_evidence.py", "line": 48, "contains": '"/fapi/v1/fundingRate"'},
             {"path": "app/data/derivatives_source_evidence.py", "line": 52, "contains": '"/v5/market/funding/history"'},
-            {"path": "app/pipeline/scanner_runner.py", "line": 2660, "contains": "async def _fetch_optional_market_data("},
-            {"path": "app/pipeline/scanner_runner.py", "line": 4928, "contains": "def _derivatives_enrichment_input("},
-            {"path": "app/pipeline/scanner_runner.py", "line": 4953, "contains": "def _derivatives_rejection("},
-            {"path": "app/pipeline/scanner_runner.py", "line": 1853, "contains": "status=ScannerPipelineStatus.REJECTED_BY_DERIVATIVES,"},
+            {"path": "app/pipeline/scanner_runner.py", "line": 2661, "contains": "async def _fetch_optional_market_data("},
+            {"path": "app/pipeline/scanner_runner.py", "line": 4933, "contains": "def _derivatives_enrichment_input("},
+            {"path": "app/pipeline/scanner_runner.py", "line": 4958, "contains": "def _derivatives_rejection("},
+            {"path": "app/pipeline/scanner_runner.py", "line": 1854, "contains": "status=ScannerPipelineStatus.REJECTED_BY_DERIVATIVES,"},
         ),
     },
     {
@@ -434,8 +434,8 @@ INVENTORY: tuple[dict[str, Any], ...] = (
         "runtime_enabled": "unverified",
         "expectancy_benefit": "not established",
         "code_refs": (
-            {"path": "app/pipeline/scanner_runner.py", "line": 305, "contains": "market_regime_enabled: bool = False"},
-            {"path": "app/pipeline/scanner_runner.py", "line": 2195, "contains": '"ETHUSDT", "eth_candles"'},
+            {"path": "app/pipeline/scanner_runner.py", "line": 306, "contains": "market_regime_enabled: bool = False"},
+            {"path": "app/pipeline/scanner_runner.py", "line": 2196, "contains": '"ETHUSDT", "eth_candles"'},
         ),
     },
     {

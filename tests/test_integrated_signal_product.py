@@ -72,6 +72,9 @@ class ProductMarket(BinanceFuturesClient):
         self.next_bar=next_bar
         if scenario == "before_contact":
             self.as_of=AT-timedelta(minutes=15)
+        if scenario == "still_waiting":
+            last = self.frames["15m"][-1]
+            self.frames["15m"][-1] = {**self.frames["15m"][-2], "timestamp": last["timestamp"]}
         if next_bar:
             previous=self.frames["15m"][-1]
             self.frames["15m"]=[*self.frames["15m"],{**previous,"timestamp":previous["timestamp"]+1}]
@@ -119,8 +122,9 @@ class ProductMarket(BinanceFuturesClient):
         return httpx.Response(503,json={"msg":"synthetic optional provider outage"})
 
 
-def _scan(ratio, direction, *, next_bar=False, room=False, scenario="valid", universe=None, **config_overrides):
+def _scan(ratio, direction, *, next_bar=False, room=False, scenario="valid", universe=None, poll_minutes=0, **config_overrides):
     client=ProductMarket(ratio,direction,next_bar=next_bar,room=room,scenario=scenario)
+    client.as_of += timedelta(minutes=poll_minutes)
     config=_config(list(universe.resolved_symbols) if universe else ["BTCUSDT"], strategy_version=SELECTIVE_VERSION, htf_timeframe="1d", structure_timeframe="4h",
                    global_context_enabled=False, decision_timestamp=client.as_of, **config_overrides)
     async def scan():
@@ -228,9 +232,11 @@ def test_configured_stricter_rr_is_preserved():
     assert result.results[0].trade_idea is None
 
 
-def test_real_watch_waits_for_contact_before_trigger_and_confirmation(tmp_path):
+@pytest.mark.parametrize("repeat_before_contact", [False, True])
+def test_real_watch_waits_for_contact_before_trigger_and_confirmation(tmp_path, repeat_before_contact):
     db=bootstrap_operational_test_database(tmp_path/"watch-progression.db")
-    result,_client=_scan(D(".750"),"long",scenario="before_contact",room=True)
+    config = {"strategy_modes": ("scalp", "swing"), "min_rr": D("3")} if repeat_before_contact else {}
+    result,_client=_scan(D(".750"),"long",scenario="before_contact",room=True,**config)
     assert result.results[0].trade_idea is None
     register_synthetic_scan_run(db,"watch-before")
     watching=apply_lifecycle_to_run_result(result,database_path=db,scan_run_id="watch-before",
@@ -240,11 +246,44 @@ def test_real_watch_waits_for_contact_before_trigger_and_confirmation(tmp_path):
     assert owner.confirmation_count == 0
     assert all(not getattr(result.results[0].strategy_results[mode],mode).pullback_zone.selective_fib.execution_eligible
                for mode in result.results[0].rejected_strategy_modes)
+    for minutes in ((5, 10) if repeat_before_contact else ()):
+        run_id = f"watch-still-before-{minutes}"
+        register_synthetic_scan_run(db, run_id)
+        polled, _ = _scan(D(".750"), "long", scenario="before_contact", room=True, poll_minutes=minutes, **config)
+        repeated = apply_lifecycle_to_run_result(
+            polled, database_path=db, scan_run_id=run_id,
+            now=(AT-timedelta(minutes=15-minutes)).isoformat(), expected_identity=SYNTHETIC_IDENTITY,
+        ).results[0].lifecycle_state
+        assert repeated.lifecycle_id == owner.lifecycle_id
+        assert repeated.current_state == owner.current_state
+        assert repeated.failed_gate == "entry_zone_not_touched"
+        assert repeated.decay_count == 0
+        assert repeated.confirmation_count == 0
     for index,next_bar in enumerate((False,True)):
         run_id=f"watch-after-{index}"
         register_synthetic_scan_run(db,run_id)
-        result,_client=_scan(D(".750"),"long",room=True,next_bar=next_bar)
+        result,_client=_scan(D(".750"),"long",room=True,next_bar=next_bar,**config)
         advanced=apply_lifecycle_to_run_result(result,database_path=db,scan_run_id=run_id,
             now=(AT+timedelta(minutes=15*index)).isoformat(),expected_identity=SYNTHETIC_IDENTITY)
         assert advanced.results[0].lifecycle_state.current_state.value == ("CONFIRMED" if next_bar else "TRIGGERED")
         assert advanced.results[0].lifecycle_state.lifecycle_id == owner.lifecycle_id
+
+
+def test_untouched_watch_still_decays_on_next_closed_bar(tmp_path):
+    db = bootstrap_operational_test_database(tmp_path / "watch-decay.db")
+    for scenario in ("before_contact", "still_waiting"):
+        result, client = _scan(D(".750"), "long", scenario=scenario, room=True,
+                               strategy_modes=("scalp", "swing"), min_rr=D("3"))
+        register_synthetic_scan_run(db, scenario)
+        state = apply_lifecycle_to_run_result(
+            result, database_path=db, scan_run_id=scenario,
+            now=client.as_of.isoformat(), expected_identity=SYNTHETIC_IDENTITY,
+        ).results[0].lifecycle_state
+        if scenario == "before_contact":
+            assert state.current_state.value == "STALKING"
+            original_id = state.lifecycle_id
+        else:
+            assert state.lifecycle_id == original_id
+            assert state.current_state.value == "EXPIRED"
+            assert state.failed_gate == "confidence_decay"
+            assert state.confirmation_count == 0
